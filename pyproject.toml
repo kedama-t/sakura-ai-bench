@@ -1,0 +1,7 @@
+[project]
+name = "sakura-ai-bench"
+version = "1.0.0"
+description = "さくらのAI Engine の詰め込み限界を測る検証スクリプト"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["openai>=1.30"]

@@ -1,2 +1,10 @@
 results/
 __pycache__/
+.env
+docs/
+.venv/
+.pytest_cache/
+*.pyc
+*.sqlite3
+.DS_Store
+.vscode/

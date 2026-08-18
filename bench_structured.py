@@ -150,6 +150,12 @@ def score_batch(items: list[dict[str, Any]], parsed: list[dict[str, Any]], produ
         seen[index] = value if isinstance(value, str) else None
     outside = sum(1 for value in seen.values() if value not in product_ids)
     correct = sum(1 for index, value in seen.items() if value == items[index]["expected_product_id"])
+    index_ok = (
+        len(parsed) == len(items)
+        and duplicates == 0
+        and out_of_range == 0
+        and sorted(seen) == list(range(len(items)))
+    )
     per_difficulty: Counter[str] = Counter()
     for index, value in seen.items():
         if value == items[index]["expected_product_id"]:
@@ -159,6 +165,7 @@ def score_batch(items: list[dict[str, Any]], parsed: list[dict[str, Any]], produ
         "missing": [index for index in range(len(items)) if index not in seen],
         "duplicates": duplicates,
         "out_of_range": out_of_range,
+        "index_ok": index_ok,
         "outside_candidates": outside,
         "correct": correct,
         "correct_by_difficulty": dict(per_difficulty),
@@ -190,6 +197,8 @@ def run_batch(
     model: str,
     features: set[str],
     effort: str | None = None,
+    max_tokens: int | None = None,
+    upstream_base_url: str | None = None,
 ) -> dict[str, Any]:
     prompt = build_prompt(items, catalog, with_format_hint=mode != "json_schema")
     kwargs: dict[str, Any] = {
@@ -199,6 +208,10 @@ def run_batch(
     }
     if effort:
         kwargs["reasoning_effort"] = effort
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+    if upstream_base_url:
+        kwargs["extra_body"] = {"baseUrl": upstream_base_url}
     if mode == "json_object":
         kwargs["response_format"] = {"type": "json_object"}
     elif mode == "json_schema":
@@ -208,10 +221,12 @@ def run_batch(
     elapsed_ms = (time.perf_counter() - started) * 1000
     content = response.choices[0].message.content or ""
     reasoning = reasoning_of(response)
+    usage = usage_of(response)
     record: dict[str, Any] = {
         "n_items": len(items),
         "elapsed_ms": round(elapsed_ms, 1),
-        "usage": usage_of(response),
+        "usage": usage,
+        "reasoning_tokens": (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
         "reasoning_chars": len(reasoning),
         "reasoning_sha256": hashlib.sha256(reasoning.encode("utf-8")).hexdigest(),
         "finish_reason": response.choices[0].finish_reason,
@@ -241,10 +256,11 @@ def aggregate(records: list[dict[str, Any]], total_items: int) -> dict[str, Any]
         "requests": len(records),
         "items": total_items,
         "returned": returned,
-        "missing_rate": round(1 - returned / total_items, 4) if total_items else 0.0,
+        "missing_rate": round(sum(not record.get("index_ok", False) for record in records) / len(records), 4) if records else 0.0,
         "accuracy": round(correct / total_items, 4) if total_items else 0.0,
         "outside_candidates": sum(record.get("outside_candidates", 0) for record in records),
         "duplicates": sum(record.get("duplicates", 0) for record in records),
+        "index_failures": sum(not record.get("index_ok", False) for record in records),
         "parse_errors": sum(1 for record in records if "parse_error" in record),
         "non_strict_json": sum(1 for record in records if not record.get("strict_json", True)),
         "truncated": sum(1 for record in records if record.get("finish_reason") not in (None, "stop")),
@@ -261,7 +277,7 @@ def aggregate(records: list[dict[str, Any]], total_items: int) -> dict[str, Any]
 
 def markdown_table(results: list[dict[str, Any]]) -> str:
     header = (
-        "| mode | batch | req | 欠落率 | 正解率 | 候補外 | 重複 | パース失敗 | 平均ms | ms/件 | in_tok | out_tok | tok/件 |\n"
+        "| mode | batch | req | 欠落率 | 正解率 | 候補外 | 重複 | パース失敗 | 平均ms | ms/件 | in_tok（処理合計） | out_tok（処理合計） | tok/件 |\n"
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     )
     rows = []
@@ -313,6 +329,8 @@ def sweep(
     features: set[str],
     model: str,
     effort: str | None,
+    max_tokens: int | None = None,
+    upstream_base_url: str | None = None,
 ) -> list[dict[str, Any]]:
     assert client is not None
     results: list[dict[str, Any]] = []
@@ -326,7 +344,18 @@ def sweep(
             for start in range(0, len(items), size):
                 chunk = items[start : start + size]
                 try:
-                    record = run_batch(client, chunk, catalog, product_ids, mode, model, features, effort)
+                    record = run_batch(
+                        client,
+                        chunk,
+                        catalog,
+                        product_ids,
+                        mode,
+                        model,
+                        features,
+                        effort,
+                        max_tokens,
+                        upstream_base_url,
+                    )
                 except Exception as exc:
                     # 400 ならモード自体が非対応。残りのバッチを投げずに次のモードへ回す。
                     unsupported = f"{type(exc).__name__}: {exc}"
@@ -347,7 +376,7 @@ def sweep(
     return results
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="出力形式モード×バッチサイズで詰め込み限界を測る")
     parser.add_argument("--base-url", default=os.getenv("SAKURA_BASE_URL", DEFAULT_BASE_URL))
     parser.add_argument("--model", default="gpt-oss-120b")
@@ -360,10 +389,12 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=42, help="並べ替えのシード。バッチ内の製品が偏らないようにする")
     parser.add_argument("--effort", default=None, help="reasoning_effort を1水準だけ指定する")
     parser.add_argument("--effort-sweep", default=None, help="reasoning_effort を振って比較する（例: low,medium,high）")
+    parser.add_argument("--max-tokens", type=int, default=None, help="出力トークン上限。未指定ならAPI既定値")
+    parser.add_argument("--upstream-base-url", default=None, help="Proxy使用時の上流baseUrl")
     parser.add_argument("--timeout", type=float, default=300.0, help="1リクエストのタイムアウト秒")
     parser.add_argument("--output", default="results/structured.json")
     parser.add_argument("--dry-run", action="store_true", help="APIを呼ばず、プロンプトと消費見積もりだけ出す")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     modes = [mode.strip() for mode in args.modes.split(",") if mode.strip()]
     sizes = [int(size) for size in args.sizes.split(",") if size.strip()]
@@ -396,7 +427,19 @@ def main() -> int:
     for effort in efforts:
         if effort:
             print(f"=== reasoning_effort={effort} ===")
-        by_effort[effort or "default"] = sweep(client, items, catalog, product_ids, modes, sizes, features, args.model, effort)
+        by_effort[effort or "default"] = sweep(
+            client,
+            items,
+            catalog,
+            product_ids,
+            modes,
+            sizes,
+            features,
+            args.model,
+            effort,
+            args.max_tokens,
+            args.upstream_base_url,
+        )
 
     tables = [markdown_table(results) for results in by_effort.values()]
     table = "\n\n".join(tables)
@@ -416,6 +459,8 @@ def main() -> int:
                     "sizes": sizes,
                     "features": sorted(features),
                     "efforts": efforts,
+                    "max_tokens": args.max_tokens,
+                    "upstream_base_url": args.upstream_base_url,
                     "seed": args.seed,
                     "items": len(items),
                 },
